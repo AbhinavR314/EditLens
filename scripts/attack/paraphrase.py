@@ -14,7 +14,8 @@ CSV describe the *original* text, so they are renamed orig_<col> to avoid mixing
 them up with scores computed on the paraphrase.
 
 Rows are paraphrased in chunks of at most --chunk_words words (a few sentences),
-then rejoined, so documents of any length fit the model's context. Results are
+then rejoined, so documents of any length fit the model's context; --strength study
+paraphrases whole documents instead, as human participants do. Results are
 appended to paraphrases.jsonl after every group of documents, so an interrupted
 run resumes where it stopped when re-run with the same arguments.
 
@@ -24,6 +25,10 @@ Usage:
 
   # real run (downloads the model on first use; ~15 GB for the 7B default)
   python scripts/attack/paraphrase.py --strength heavy --n_per_type 250
+
+  # human-study baseline: participants' instructions, whole documents, the exact
+  # docs the participants were assigned (one text_id per line)
+  python scripts/attack/paraphrase.py --strength study --text_ids assigned_ids.txt
 
   # score the paraphrased set with a detector
   python scripts/inference.py --checkpoint pangram/editlens_roberta-large \
@@ -66,6 +71,19 @@ PROMPTS = {
         f"roughly the same length. {FIDELITY_RULE} Output only the rewritten passage, with "
         "no introduction or commentary.\n\nPassage:\n{chunk}"
     ),
+    # The instructions given to human participants, minus the human-only lines
+    # (spreadsheet, no-AI rule, grading), so model and human paraphrases are comparable.
+    # FIDELITY_RULE is only added with --fidelity, since participants don't see it.
+    "study": (
+        "Rewrite the passage below in your own words while preserving its original meaning.\n"
+        "- Change the wording and sentence structure rather than simply replacing individual words.\n"
+        "- Preserve the substantive information and points expressed in the original. Do not add "
+        "new information or your own opinions.\n"
+        "{fidelity}"
+        "The texts include human-generated and AI-generated passages; individual sources are not "
+        "labeled.\n\nOutput only the rewritten passage, with no introduction or commentary."
+        "\n\nPassage:\n{chunk}"
+    ),
 }
 
 # Columns that are labels relative to source_text, not detector outputs
@@ -76,7 +94,9 @@ PREAMBLE = re.compile(r"^\s*(sure|certainly|of course|here(?:'s| is| are))[^\n]*
 
 def split_chunks(text: str, max_words: int) -> list[str]:
     """Greedily pack whole sentences into chunks of at most max_words words.
-    A single sentence longer than max_words is split by words."""
+    A single sentence longer than max_words is split by words. max_words <= 0 = no chunking."""
+    if max_words <= 0:
+        return [text.strip()]
     chunks, current, n = [], [], 0
     for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
         words = sentence.split()
@@ -262,7 +282,8 @@ def paraphrase_docs(group: pd.DataFrame, generate, args) -> list[dict]:
     outputs = {}
     for i in range(0, len(jobs), args.batch_size):
         batch = jobs[i : i + args.batch_size]
-        prompts = [PROMPTS[args.strength].format(chunk=chunk) for _, _, chunk in batch]
+        fidelity = f"- {FIDELITY_RULE}\n" if args.fidelity else ""
+        prompts = [PROMPTS[args.strength].format(chunk=chunk, fidelity=fidelity) for _, _, chunk in batch]
         for (d, c, _), completion in zip(batch, generate(prompts)):
             outputs[(d, c)] = clean_output(completion)
 
@@ -304,8 +325,27 @@ def select_rows(df: pd.DataFrame, args) -> tuple[pd.DataFrame, pd.DataFrame]:
             lambda g: g.sample(min(args.n_per_type, len(g)), random_state=args.seed)
         )
 
-    targets = sample(df[df["text_type"].isin(args.types)])
-    humans = sample(df[df["text_type"] == "human_written"]) if args.keep_human else df.iloc[0:0]
+    if args.text_ids:
+        # An exact doc list (e.g. the participants' assignments): ignore --types / --n_per_type
+        if args.text_ids.endswith(".csv"):
+            ids = pd.read_csv(args.text_ids)["text_id"].astype(str).tolist()
+        else:
+            with open(args.text_ids) as f:
+                ids = [line.strip() for line in f if line.strip()]
+        targets = df[df["text_id"].isin(ids)]
+        missing = set(ids) - set(targets["text_id"])
+        if missing:
+            print(f"Warning: {len(missing)} of {len(set(ids))} text_ids not found in {args.input}")
+    else:
+        targets = sample(df[df["text_type"].isin(args.types)])
+
+    keep_human = args.keep_human
+    if keep_human and (targets["text_type"] == "human_written").any():
+        # Human docs are being paraphrased themselves, so unparaphrased copies would duplicate
+        # their text_ids; their original scores are still in the orig_* columns.
+        print("Note: human_written docs are being paraphrased, so --keep_human is turned off.")
+        keep_human = False
+    humans = sample(df[df["text_type"] == "human_written"]) if keep_human else df.iloc[0:0]
     return targets, humans
 
 
@@ -340,6 +380,9 @@ def parse_args():
     p = argparse.ArgumentParser(description="Paraphrase AI text with a local LLM (detector-robustness test)")
     p.add_argument("--input", default="data/test.csv", help="CSV with text_id, text, text_type columns")
     p.add_argument("--types", nargs="+", default=["ai_generated", "ai_edited"], help="text_type values to paraphrase")
+    p.add_argument("--text_ids", default=None,
+                   help="File of exact text_ids to paraphrase (one per line, or a .csv with a text_id column); "
+                        "overrides --types / --n_per_type")
     p.add_argument("--n_per_type", type=int, default=250, help="Rows per text_type to sample (0 = all)")
     p.add_argument("--keep_human", action=argparse.BooleanOptionalAction, default=True,
                    help="Also include unmodified human rows (same count), so one scoring run also gives the false-positive rate")
@@ -349,14 +392,24 @@ def parse_args():
                    help="auto = 4-bit on CUDA (fits 12 GB for a 7B model), unquantized otherwise")
     p.add_argument("--batch_size", type=int, default=8, help="Chunks per generation batch")
     p.add_argument("--docs_per_step", type=int, default=8, help="Documents between checkpoint writes")
-    p.add_argument("--chunk_words", type=int, default=200)
-    p.add_argument("--max_new_tokens", type=int, default=512)
+    p.add_argument("--fidelity", action="store_true",
+                   help="Add FIDELITY_RULE to the study prompt (light/heavy always include it)")
+    p.add_argument("--chunk_words", type=int, default=None,
+                   help="Max words per chunk; 0 = whole documents. Default: 0 for study, 200 otherwise")
+    p.add_argument("--max_new_tokens", type=int, default=None,
+                   help="Default: 1600 for whole documents, 512 when chunked")
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--top_p", type=float, default=0.95)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--output_dir", default=None, help="Default: outputs/paraphrase_<strength>_<model>")
     p.add_argument("--dry_run", action="store_true", help="No model: echo text in upper case, to test the plumbing")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.chunk_words is None:
+        args.chunk_words = 0 if args.strength == "study" else 200
+    if args.max_new_tokens is None:
+        # whole documents run up to ~800 words (~1,100 tokens), so leave headroom
+        args.max_new_tokens = 1600 if args.chunk_words <= 0 else 512
+    return args
 
 
 def main():
