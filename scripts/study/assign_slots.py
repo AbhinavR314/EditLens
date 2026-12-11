@@ -24,6 +24,9 @@ Usage:
     python scripts/study/assign_slots.py enroll --signups form_export.csv
     # at the end: friends fill the remaining empty slots
     python scripts/study/assign_slots.py enroll --signups friends.csv --filled_by friend
+    # every pair in the pool (both halves, markdown stripped), e.g. for AI paraphrasing as
+    # inverse-model training data; the texts assigned to humans are flagged and listed first
+    python scripts/study/assign_slots.py export_pool
 
 Outputs (in --out_dir, default outputs/study/, gitignored):
     assignments.csv        the plan: one row per slot x text
@@ -33,6 +36,7 @@ Outputs (in --out_dir, default outputs/study/, gitignored):
                            for inference.py (baseline scores) and paraphrase.py --input
     text_ids.txt           every planned text_id, for paraphrase.py --text_ids
     roster.csv             slot_id, name, email, filled_by  (PRIVATE: only file with personal info)
+    pool_texts.csv / _arrow, pool_text_ids.txt   (export_pool) both halves of every pair in the pool
 """
 
 import argparse
@@ -74,6 +78,10 @@ def parse_args():
     enroll = sub.add_parser("enroll", help="Give new sign-ups the next free slots")
     enroll.add_argument("--signups", required=True, help="CSV with an email column (e.g. Google Form export)")
     enroll.add_argument("--filled_by", default="participant", help="Tag for these people, e.g. 'friend'")
+
+    pool = sub.add_parser("export_pool", help="Write both halves of every pair in the pool, stripped")
+    pool.add_argument("--input", default="data/test.csv")
+    pool.add_argument("--exclude_sources", nargs="*", default=["enron"])
 
     args = p.parse_args()
     if args.command == "plan":
@@ -306,12 +314,52 @@ def run_enroll(args):
             print(f"Empty slots in started rings (fill these first, e.g. with friends): {', '.join(gaps)}")
 
 
+# ---------------------------------------------------------------- export_pool
+
+def run_export_pool(args):
+    """Both halves of every pair in the pool, markdown stripped, in test.csv's format.
+
+    For the AI paraphraser (inverse-model training data). Texts assigned to human participants
+    are flagged (assigned_to_humans) and come first, so an interrupted paraphrase run has done
+    them; when training, exclude every pair whose pair_id is assigned, or the test originals leak.
+    """
+    from datasets import Dataset, disable_progress_bars
+
+    disable_progress_bars()
+    source = load_source(args.input, args.exclude_sources)
+    pairs = load_pairs(source)
+    halves = [pairs[[c for c in pairs.columns if c.endswith(suf)] + ["source_id"]]
+              .rename(columns=lambda c: c[:-2] if c.endswith(suf) else c) for suf in ("_h", "_a")]
+    pool = pd.concat(halves, ignore_index=True)
+    pool["pair_id"] = pool["source_id"]
+    pool["raw_text"] = pool["text"]
+    pool["text"] = pool["raw_text"].map(strip_markdown)
+    pool["had_markdown"] = pool["raw_text"].map(has_markdown)
+    pool = pool.drop(columns=[c for c in pool.columns if c.endswith("_score") and c not in LABEL_SCORE_COLS])
+
+    plan_path = os.path.join(args.out_dir, "assignments.csv")
+    assigned = set(pd.read_csv(plan_path)["text_id"]) if os.path.exists(plan_path) else set()
+    if not assigned:
+        print(f"No plan at {plan_path}; assigned_to_humans will be False everywhere.")
+    pool["assigned_to_humans"] = pool["text_id"].isin(assigned)
+    pool = pool.sort_values(["assigned_to_humans", "pair_id", "text_type"],
+                            ascending=[False, True, False]).reset_index(drop=True)
+    assert pool["text_id"].is_unique
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    pool.to_csv(os.path.join(args.out_dir, "pool_texts.csv"), index=False)
+    Dataset.from_pandas(pool, preserve_index=False).save_to_disk(os.path.join(args.out_dir, "pool_texts_arrow"))
+    with open(os.path.join(args.out_dir, "pool_text_ids.txt"), "w") as f:
+        f.write("\n".join(pool["text_id"].astype(str)) + "\n")
+    print(f"{len(pool)} texts from {pool['pair_id'].nunique()} pairs "
+          f"({pool['assigned_to_humans'].sum()} assigned to humans, listed first). "
+          f"Markdown stripped from {pool['had_markdown'].sum()}. "
+          f"Wrote pool_texts.csv/_arrow and pool_text_ids.txt in {args.out_dir}/")
+
+
 def main():
     args = parse_args()
-    if args.command == "plan":
-        run_plan(args)
-    else:
-        run_enroll(args)
+    {"plan": run_plan, "enroll": run_enroll, "export_pool": run_export_pool}[args.command](args)
 
 
 if __name__ == "__main__":
